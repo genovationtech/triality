@@ -5,7 +5,7 @@ from triality import *
 # Problem: ∇²u = -2 on unit square, u = 0 on boundary
 
 u = Field("u")
-eq = laplacian(u) == -2
+eq = Eq(laplacian(u), -2)
 domain = Square(1.0)
 bc = {'left': 0, 'right': 0, 'bottom': 0, 'top': 0}
 

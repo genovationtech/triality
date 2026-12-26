@@ -244,7 +244,7 @@ validate() {
     if python3 -c "
 from triality import *
 u = Field('u')
-sol = solve(laplacian(u) == 1, Interval(0, 1), bc={'left': 0, 'right': 0})
+sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={'left': 0, 'right': 0})
 assert sol.grid.shape[0] > 0
 print('Solver OK')
 " 2>/dev/null; then
@@ -322,7 +322,7 @@ summary() {
     echo -e "    ${WHITE}python3 -c \"${RESET}"
     echo -e "    ${WHITE}from triality import *${RESET}"
     echo -e "    ${WHITE}u = Field('u')${RESET}"
-    echo -e "    ${WHITE}sol = solve(laplacian(u) == 1, Interval(0, 1), bc={'left': 0, 'right': 0})${RESET}"
+    echo -e "    ${WHITE}sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={'left': 0, 'right': 0})${RESET}"
     echo -e "    ${WHITE}print(f'Solved: {sol.grid.shape[0]} points, max = {sol.values.max():.4f}')${RESET}"
     echo -e "    ${WHITE}\"${RESET}"
     echo ""

@@ -66,7 +66,7 @@ verify: ## Quick verification — solve a PDE
 	@$(PYTHON) -c "\
 	from triality import *; \
 	u = Field('u'); \
-	sol = solve(laplacian(u) == 1, Interval(0,1), bc={'left':0,'right':0}); \
+	sol = solve(Eq(laplacian(u), 1), Interval(0,1), bc={'left':0,'right':0}); \
 	print(f'Solved: {sol.grid.shape[0]} pts, max={sol.values.max():.4f}'); \
 	print('All systems nominal.')"
 

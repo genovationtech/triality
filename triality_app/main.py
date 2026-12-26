@@ -1399,6 +1399,47 @@ def tool_optimize_parameter(
     return final or {"error": "No results produced."}
 
 
+# In a driven flow the peak speed is just the speed imposed at the boundary, so it
+# cannot rank designs. Score these requests on the domain-averaged speed instead.
+_OBJECTIVE_ALIASES = {
+    "navier_stokes": {
+        name: "mean_velocity"
+        for name in ("velocity", "velocity_magnitude", "max_velocity", "peak_velocity", "speed")
+    },
+}
+
+
+def _score_objective(module_name: str, result: RuntimeExecutionResult, config: Dict,
+                     objective_field: str) -> Tuple[str, float]:
+    """Return (metric name, value) for an optimization objective.
+
+    The objective may name an engineering observable or a solver field. A field
+    is scored by its largest absolute value.
+    """
+    from triality.observables import compute_observables
+
+    wanted = objective_field.lower()
+    wanted = _OBJECTIVE_ALIASES.get(module_name, {}).get(wanted, wanted)
+    fields = result.generated_state.fields
+
+    def peak(name: str) -> Tuple[str, float]:
+        arr = np.abs(np.asarray(fields[name].data))
+        finite = arr[np.isfinite(arr)]
+        return name, float(np.max(finite)) if finite.size > 0 else 0.0
+
+    for name in fields:
+        if name.lower() == wanted:
+            return peak(name)
+    for obs in compute_observables(module_name, result.generated_state, config,
+                                   native_result=result.result_payload):
+        if obs.name.lower() == wanted and isinstance(obs.value, (int, float)) and not isinstance(obs.value, bool):
+            return obs.name, float(obs.value)
+    for name in fields:
+        if wanted in name.lower():
+            return peak(name)
+    return peak(next(iter(fields)))
+
+
 def _iter_optimize_parameter(
     module_name: str,
     config: Dict,
@@ -1420,6 +1461,7 @@ def _iter_optimize_parameter(
     evaluations = []
     eval_count = 0
     total_evals = n_evals * 2 + 1  # 2 evals per iteration + 1 final
+    metric_name = [objective_field]  # what the objective was actually scored on
 
     _pending_sub_progress = []  # sub-step progress from inner solves
 
@@ -1437,17 +1479,7 @@ def _iter_optimize_parameter(
                 _pending_sub_progress.append(item)
         if result is None or not result.success or not result.generated_state:
             return float("-inf") if objective == "maximize" else float("inf")
-        for fname, field in result.generated_state.fields.items():
-            if objective_field.lower() in fname.lower():
-                arr = np.asarray(field.data)
-                finite = np.abs(arr)[np.isfinite(arr)]
-                metric = float(np.max(finite)) if finite.size > 0 else 0.0
-                evaluations.append({"param_value": val, "metric": metric})
-                return metric
-        first_field = list(result.generated_state.fields.values())[0]
-        arr = np.asarray(first_field.data)
-        finite = np.abs(arr)[np.isfinite(arr)]
-        metric = float(np.max(finite)) if finite.size > 0 else 0.0
+        metric_name[0], metric = _score_objective(module_name, result, cfg, objective_field)
         evaluations.append({"param_value": val, "metric": metric})
         return metric
 
@@ -1495,27 +1527,23 @@ def _iter_optimize_parameter(
     optimal_metric = 0.0
     optimal_observables = []
     if result_opt.success and result_opt.generated_state:
-        for fname, field in result_opt.generated_state.fields.items():
-            if objective_field.lower() in fname.lower():
-                arr = np.asarray(field.data)
-                finite = np.abs(arr)[np.isfinite(arr)]
-                optimal_metric = float(np.max(finite)) if finite.size > 0 else 0.0
-                break
-        else:
-            first_field = list(result_opt.generated_state.fields.values())[0]
-            arr = np.asarray(first_field.data)
-            finite = np.abs(arr)[np.isfinite(arr)]
-            optimal_metric = float(np.max(finite)) if finite.size > 0 else 0.0
+        metric_name[0], optimal_metric = _score_objective(module_name, result_opt, cfg_opt, objective_field)
         evaluations.append({"param_value": optimal_val, "metric": optimal_metric})
         from triality.observables import compute_observables
         obs = compute_observables(module_name, result_opt.generated_state, cfg_opt, native_result=result_opt.result_payload)
         optimal_observables = [o.to_dict() for o in obs]
 
+    # If every evaluation scored the same, the search found nothing
+    scores = [e["metric"] for e in evaluations]
+    flat = len(scores) > 1 and (max(scores) - min(scores)) <= 1e-9 * max(abs(max(scores)), abs(min(scores)), 1e-300)
+
     yield {
         "module_name": module_name,
         "param_path": param_path,
         "objective": objective,
-        "objective_field": objective_field,
+        "objective_field": metric_name[0],
+        "requested_objective": objective_field,
+        "flat_objective": flat,
         "optimal_param_value": optimal_val,
         "optimal_metric": optimal_metric,
         "bounds": bounds,
@@ -2291,7 +2319,7 @@ def _heuristic_plan(prompt: str, scenario_id: Optional[str] = None) -> Dict[str,
     elif intent == "optimize_parameter":
         param_path, lo, hi, _ = _detect_sweep_params(text, module_name, config)
         _objective_fields = {
-            "navier_stokes": "velocity",
+            "navier_stokes": "mean_velocity",
             "drift_diffusion": "electrostatic_potential",
             "sensing": "detection_probability",
             "electrostatics": "electric_field_magnitude",
@@ -2356,7 +2384,9 @@ def _heuristic_plan(prompt: str, scenario_id: Optional[str] = None) -> Dict[str,
 def _detect_sweep_params(text: str, module_name: str, config: Dict) -> Tuple[str, float, float, int]:
     """Detect which parameter to sweep and its range from prompt text."""
     # Try to extract explicit range
-    range_match = re.search(r"from\s+([0-9.e+-]+)\s+to\s+([0-9.e+-]+)", text)
+    number = r"([-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?)"
+    range_match = (re.search(rf"from\s+{number}\s+to\s+{number}", text)
+                   or re.search(rf"between\s+{number}\s+and\s+{number}", text))
     steps_match = re.search(r"(\d+)\s+steps", text)
     steps = int(steps_match.group(1)) if steps_match else 5
 
@@ -2560,7 +2590,7 @@ def _build_comparison_scenarios(text: str, module_name: str, config: Dict) -> Li
 # ---------------------------------------------------------------------------
 #  Programmatic Insights — deterministic analysis of results
 # ---------------------------------------------------------------------------
-def _validate_against_benchmarks(module: str, fields: Dict) -> List[str]:
+def _validate_against_benchmarks(module: str, fields: Dict, metadata: Optional[Dict] = None) -> List[str]:
     """Compare field stats against reference benchmarks and return validation lines."""
     benchmarks = REFERENCE_BENCHMARKS.get(module, {})
     if not benchmarks:
@@ -2576,9 +2606,8 @@ def _validate_against_benchmarks(module: str, fields: Dict) -> List[str]:
         elif bench_key == "velocity_x_min":
             actual = fields.get("velocity_x", {}).get("min")
         elif bench_key == "built_in_potential_v":
-            pot = fields.get("electrostatic_potential", {})
-            if pot:
-                actual = abs(pot.get("max", 0) - pot.get("min", 0))
+            # Not the potential drop in the field: that shrinks with forward bias
+            actual = (metadata or {}).get("built_in_potential")
         if actual is None:
             continue
         in_range = lo <= actual <= hi
@@ -2735,7 +2764,7 @@ def _build_programmatic_insights(tool_results: List[Dict], scenario: Optional[Di
                         insights.append("**Design feedback:** Increase grid resolution or reduce viscosity to raise Re and resolve finer vortex structure.")
                     insights.append("**Model limits:** 2D incompressible; no turbulence model; lid-driven geometry only.")
                     # Validation
-                    insights.extend(_validate_against_benchmarks(module, fields))
+                    insights.extend(_validate_against_benchmarks(module, fields, (result.get("state") or {}).get("metadata")))
 
                 elif module == "drift_diffusion":
                     pot = fields.get("electrostatic_potential", {})
@@ -2761,8 +2790,8 @@ def _build_programmatic_insights(tool_results: List[Dict], scenario: Optional[Di
                     else:
                         insights.append("**Physics interpretation:** Forward bias reduces the depletion width and lowers the potential barrier, enabling exponential current increase (Shockley equation). The I-V knee occurs near the built-in potential.")
                         insights.append("**Design feedback:** Doping asymmetry (N_d vs N_a) controls the built-in potential and breakdown characteristics. Verify turn-on voltage meets circuit requirements.")
-                    insights.append("**Model limits:** 1D drift-diffusion; no recombination models beyond SRH; no high-injection effects.")
-                    insights.extend(_validate_against_benchmarks(module, fields))
+                    insights.append("**Model limits:** 1D drift-diffusion; constant mobility and no recombination unless enabled; no breakdown.")
+                    insights.extend(_validate_against_benchmarks(module, fields, (result.get("state") or {}).get("metadata")))
 
                 elif module == "sensing":
                     det_prob = fields.get("detection_probability", {})
@@ -2940,7 +2969,13 @@ def _build_programmatic_insights(tool_results: List[Dict], scenario: Optional[Di
         elif tool_name == "optimize_parameter":
             opt_val = result.get('optimal_param_value', 0)
             opt_metric = result.get('optimal_metric', 0)
-            insights.append(f"- Optimization: {result.get('param_path')} optimal={opt_val:.4g}, metric={opt_metric:.4g}")
+            if result.get("flat_objective"):
+                insights.append(f"- Optimization: {result.get('param_path')} has no effect on {result.get('objective_field')} "
+                                f"(every run scored {opt_metric:.4g}).")
+                insights.append("  - NO OPTIMUM FOUND: do NOT report an optimal value. Choose an objective that responds to this parameter.")
+                insights.append("")
+                continue
+            insights.append(f"- Optimization: {result.get('param_path')} optimal={opt_val:.4g}, {result.get('objective_field', 'metric')}={opt_metric:.4g}")
             bounds = result.get("bounds", [])
             at_boundary = False
             if bounds and len(bounds) == 2:
@@ -4067,6 +4102,9 @@ def _build_deterministic_summary(
 
         elif tool_name == "optimize_parameter":
             lines.append(f"### Optimization — {result.get('param_path', '')} ({elapsed:.3f}s)\n")
+            if result.get("flat_objective"):
+                lines.append(f"- **No optimum found:** {result.get('param_path', 'the parameter')} has no effect on {result.get('objective_field', 'the objective')}\n")
+                continue
             lines.append(f"- **Optimal value:** {result.get('optimal_param_value', 'N/A'):.6g}")
             lines.append(f"- **Optimal metric ({result.get('objective_field', '')}):** {result.get('optimal_metric', 'N/A'):.6g}")
             lines.append(f"- **Objective:** {result.get('objective', 'maximize')}")

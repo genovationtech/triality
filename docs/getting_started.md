@@ -43,10 +43,10 @@ If the Rust backend is not installed, Triality falls back to pure-Python NumPy/S
 ### Example 1: Solve a PDE in 3 lines
 
 ```python
-from triality import Field, solve, laplacian, Interval
+from triality import Field, Eq, solve, laplacian, Interval
 
 u = Field("u")
-sol = solve(laplacian(u) == 1, Interval(0, 1), bc={'left': 0, 'right': 0})
+sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={'left': 0, 'right': 0})
 print(f"u(0.5) = {sol(0.5):.6f}")   # -0.125000
 sol.plot()
 ```
@@ -164,8 +164,8 @@ bc = {
 ### Solve
 
 ```python
-from triality import solve
-sol = solve(laplacian(u) == source_term, domain, bc=bc)
+from triality import Eq, solve
+sol = solve(Eq(laplacian(u), source_term), domain, bc=bc)
 ```
 
 ---

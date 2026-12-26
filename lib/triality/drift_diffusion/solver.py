@@ -736,7 +736,7 @@ class DriftDiffusionSolverV2:
         tolerance : float
             Convergence tolerance [V].
         under_relaxation : float
-            Damping factor (0 < alpha <= 1).
+            Accepted for backwards compatibility; no longer needed.
 
         Returns
         -------
@@ -752,30 +752,21 @@ class DriftDiffusionSolverV2:
             max_iterations=max_iterations,
             tolerance=tolerance,
             under_relaxation=under_relaxation,
+            srh=self.srh,
+            field_mobility=self.field_mob,
         )
 
         x = dd_result.x
         V = dd_result.V
         n = dd_result.n
         p = dd_result.p
-        dx = x[1] - x[0]
 
         # Electric field
         E = dd_result.electric_field()
 
-        # Current density calculation
-        if self.enable_field_mobility and self.field_mob is not None:
-            mu_n_eff = self.field_mob.mobility_n(np.abs(E), self.dd.material.mu_n)
-            mu_p_eff = self.field_mob.mobility_p(np.abs(E), self.dd.material.mu_p)
-        else:
-            mu_n_eff = self.dd.material.mu_n * np.ones_like(E)
-            mu_p_eff = self.dd.material.mu_p * np.ones_like(E)
-
-        dn_dx = np.gradient(n, dx)
-        dp_dx = np.gradient(p, dx)
-
-        J_n = q * mu_n_eff * n * E + q * self.dd.material.D_n * dn_dx
-        J_p = q * mu_p_eff * p * E - q * self.dd.material.D_p * dp_dx
+        # Currents from the continuity solve, positive in forward bias
+        J_n = dd_result.J_n
+        J_p = dd_result.J_p
         J_total = J_n + J_p
 
         return DriftDiffusionResult(

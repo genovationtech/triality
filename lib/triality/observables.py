@@ -299,7 +299,7 @@ class DriftDiffusionObservables(BaseObservableSet):
 
         dw = m.get("depletion_width")
         if dw is not None:
-            obs.append(Observable("depletion_width", round(float(dw), 6), "cm",
+            obs.append(Observable("depletion_width", float(f"{float(dw):.4g}"), "cm",
                                   "Depletion region width — determines junction capacitance", rank=1))
 
         E = _get_field(state, "electric_field")
@@ -323,7 +323,7 @@ class DriftDiffusionObservables(BaseObservableSet):
         conv = m.get("converged")
         if conv is not None:
             obs.append(Observable("converged", bool(conv), "",
-                                  "Whether the Gummel iteration converged", rank=10))
+                                  "Whether the solver converged", rank=10))
 
         # I-V data
         iv_v = m.get("iv_voltages")

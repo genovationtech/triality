@@ -46,7 +46,7 @@ pip install -e .
 from triality import *
 
 u = Field("u")
-sol = solve(laplacian(u) == 1, Interval(0, 1), bc={'left': 0, 'right': 0})
+sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={'left': 0, 'right': 0})
 print(f"Solution at x=0.5: {sol(0.5):.6f}")
 sol.plot()
 ```
@@ -120,7 +120,7 @@ f = Field("f")
 
 # Poisson equation: ∇²u = f
 sol = solve(
-    laplacian(u) == f,
+    Eq(laplacian(u), f),
     domain=Rectangle((0, 1), (0, 1)),
     bc={'left': 0, 'right': 0, 'top': 0, 'bottom': 0},
     source=lambda x, y: np.sin(np.pi * x) * np.sin(np.pi * y)

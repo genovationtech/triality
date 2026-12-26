@@ -7,7 +7,7 @@ import numpy as np
 # Exact solution: u(x) = x(1-x)/2
 
 u = Field("u")
-eq = laplacian(u) == -1
+eq = Eq(laplacian(u), -1)
 domain = Interval(0, 1)
 bc = {'left': 0, 'right': 0}
 

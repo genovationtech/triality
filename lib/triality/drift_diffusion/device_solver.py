@@ -39,14 +39,17 @@ Solves coupled Poisson + continuity equations:
 Poisson: d²V/dx² = -q(p - n + Nd - Na)/ε
 Electron: dJn/dx = 0  (steady state)
 Hole: dJp/dx = 0
-Current: Jn = qμn·n·dV/dx + qDn·dn/dx
-         Jp = qμp·p·dV/dx - qDp·dp/dx
+Current: Jn = -qμn·n·dV/dx + qDn·dn/dx
+         Jp = -qμp·p·dV/dx - qDp·dp/dx
+
+Solved by Newton iteration on the potential, with both continuity equations
+(Scharfetter-Gummel fluxes) solved exactly at every step.
 
 With simplifications:
 - Boltzmann statistics (not Fermi-Dirac)
 - Constant mobility (not field-dependent)
-- No generation-recombination
-- Room temperature (300K)
+- No generation-recombination unless an SRH model is passed to solve()
+- Temperature enters through n_i and kT/q; mobility is not scaled
 - Classical transport only
 
 **Workflow Integration:**
@@ -60,8 +63,7 @@ Then use full TCAD for the final 20%.
 """
 
 import numpy as np
-from scipy import sparse
-from scipy.sparse import linalg as spla
+from scipy.linalg import solve_banded
 from typing import Tuple, Optional, Callable
 from dataclasses import dataclass
 
@@ -73,6 +75,56 @@ T = 300            # Temperature [K]
 V_T = k_B * T / q  # Thermal voltage ~26 mV
 
 
+def _intrinsic_concentration(n_i_300: float, E_g: float, temperature: float) -> float:
+    """n_i(T) = n_i(300K) * (T/300)^(3/2) * exp(-Eg/2k * (1/T - 1/300)), Eg in eV."""
+    exponent = -E_g * q / (2 * k_B) * (1.0 / temperature - 1.0 / 300.0)
+    return n_i_300 * (temperature / 300.0) ** 1.5 * np.exp(exponent)
+
+
+def _bernoulli(u: np.ndarray) -> np.ndarray:
+    """Bernoulli function B(u) = u / (exp(u) - 1), stable for all u."""
+    u = np.clip(np.asarray(u, dtype=float), -500.0, 500.0)
+    small = np.abs(u) < 1e-5
+    safe = np.where(small, 1.0, u)
+    return np.where(small, 1.0 - u / 2 + u * u / 12, safe / np.expm1(safe))
+
+
+def _bernoulli_slope(u: np.ndarray) -> np.ndarray:
+    """dB/du of the Bernoulli function."""
+    u = np.clip(np.asarray(u, dtype=float), -500.0, 500.0)
+    small = np.abs(u) < 1e-3
+    B = _bernoulli(u)
+    safe = np.where(small, 1.0, u)
+    return np.where(small, -0.5 + u / 6, B * (1 - B - safe) / safe)
+
+
+def _solve_carrier(from_right, from_left, loss, gain, contact) -> np.ndarray:
+    """
+    Solve f[i] - f[i-1] - loss[i]*c[i] + gain[i] = 0 with fixed end values,
+    where f[i] = from_right[i]*c[i+1] - from_left[i]*c[i].
+
+    Carrier densities span more than ten decades, and ordinary elimination loses
+    the small ones to rounding. This elimination only adds, multiplies and
+    divides positive numbers, so every density stays positive and accurate.
+    """
+    n = len(loss)
+    right, left = from_right.tolist(), from_left.tolist()
+    loss, gain = loss.tolist(), gain.tolist()
+    c = [0.0] * n
+    c[0], c[-1] = float(contact[0]), float(contact[1])
+    diag, source = [0.0] * n, [0.0] * n
+    excess, carried = right[0], left[0] * c[0]
+    for i in range(1, n - 1):
+        excess += loss[i]
+        diag[i] = left[i] + excess
+        source[i] = gain[i] + carried
+        excess = right[i] * (excess / diag[i])
+        carried = left[i] * (source[i] / diag[i])
+    for i in range(n - 2, 0, -1):
+        c[i] = (right[i] * c[i + 1] + source[i]) / diag[i]
+    return np.array(c)
+
+
 @dataclass
 class SemiconductorMaterial:
     """Material properties for semiconductor"""
@@ -81,6 +133,7 @@ class SemiconductorMaterial:
     n_i: float             # Intrinsic carrier concentration [cm^-3]
     mu_n: float            # Electron mobility [cm^2/(V·s)]
     mu_p: float            # Hole mobility [cm^2/(V·s)]
+    temperature: float = 300.0  # Lattice temperature [K]
 
     @staticmethod
     def Silicon(temperature: float = 300):
@@ -93,11 +146,7 @@ class SemiconductorMaterial:
             SemiconductorMaterial for Silicon
         """
         # Temperature-dependent intrinsic carrier concentration
-        # n_i(T) ≈ n_i(300K) * (T/300)^(3/2) * exp(-Eg/2kT)
-        # Simplified model: n_i ∝ T^(3/2)
-        T_ratio = temperature / 300.0
-        n_i_300 = 1.5e10
-        n_i = n_i_300 * (T_ratio ** 1.5) * np.exp(1.5 * (1 - T_ratio))
+        n_i = _intrinsic_concentration(1.5e10, 1.12, temperature)
 
         return SemiconductorMaterial(
             name='Silicon',
@@ -105,6 +154,7 @@ class SemiconductorMaterial:
             n_i=n_i,         # cm^-3, temperature-dependent
             mu_n=1400,       # cm^2/(V·s)
             mu_p=450,
+            temperature=temperature,
         )
 
     @staticmethod
@@ -118,9 +168,7 @@ class SemiconductorMaterial:
             SemiconductorMaterial for GaAs
         """
         # Temperature-dependent intrinsic carrier concentration
-        T_ratio = temperature / 300.0
-        n_i_300 = 2.1e6  # GaAs has much lower n_i than Si
-        n_i = n_i_300 * (T_ratio ** 1.5) * np.exp(1.5 * (1 - T_ratio))
+        n_i = _intrinsic_concentration(2.1e6, 1.42, temperature)  # much lower than Si
 
         return SemiconductorMaterial(
             name='GaAs',
@@ -128,17 +176,23 @@ class SemiconductorMaterial:
             n_i=n_i,         # cm^-3
             mu_n=8500,       # cm^2/(V·s) - much higher than Si
             mu_p=400,
+            temperature=temperature,
         )
+
+    @property
+    def V_T(self):
+        """Thermal voltage kT/q at the material temperature [V]"""
+        return k_B * self.temperature / q
 
     @property
     def D_n(self):
         """Electron diffusion coefficient [cm^2/s]"""
-        return self.mu_n * V_T
+        return self.mu_n * self.V_T
 
     @property
     def D_p(self):
         """Hole diffusion coefficient [cm^2/s]"""
-        return self.mu_p * V_T
+        return self.mu_p * self.V_T
 
 
 class DriftDiffusion1D:
@@ -210,304 +264,211 @@ class DriftDiffusion1D:
             self.N_d[i] = N_d(x)
             self.N_a[i] = N_a(x)
 
+    #: Largest bias step taken when ramping to the requested voltage [V]
+    BIAS_STEP = 0.1
+
     def solve(self, applied_voltage: float = 0.0, max_iterations: int = 100,
               tolerance: float = 1e-6, under_relaxation: float = 0.3,
-              verbose: bool = False) -> 'DD1DResult':
+              verbose: bool = False, srh=None, field_mobility=None) -> 'DD1DResult':
         """
-        Solve drift-diffusion equations using Gummel iteration with damping.
+        Solve the coupled Poisson and carrier continuity equations.
+
+        The bias is ramped from equilibrium. At each step a Newton iteration
+        updates the potential, with the carriers that satisfy the continuity
+        equations recomputed for every trial potential.
 
         Args:
             applied_voltage: Applied voltage [V] (positive = forward bias)
-            max_iterations: Maximum Gummel iterations
+            max_iterations: Maximum Newton iterations per bias step
             tolerance: Convergence tolerance [V]
-            under_relaxation: Damping factor (0 < alpha <= 1). Smaller = more stable
+            under_relaxation: Accepted for backwards compatibility. The
+                Newton iteration does not need it.
             verbose: Print iteration info
+            srh: Optional ShockleyReadHall recombination model
+            field_mobility: Optional FieldDependentMobility model
 
         Returns:
             DD1DResult with solution
         """
-        if verbose:
-            print(f"Solving 1D drift-diffusion ({self.n_points} points)...")
-            print(f"  Applied voltage: {applied_voltage:.3f} V")
-            print(f"  Under-relaxation: {under_relaxation}")
+        n_i = self.material.n_i
+        V_t = self.material.V_T
+        N_net = self.N_d - self.N_a
 
-        # Initialize with equilibrium guess
-        self._initialize_equilibrium()
+        # Equilibrium: charge neutrality at every point is the starting guess
+        psi = V_t * np.arcsinh(N_net / (2 * n_i))
+        V = psi - psi[0]                       # left contact is the reference
+        n = n_i * np.exp(psi / V_t)
+        p = n_i * np.exp(-psi / V_t)
+        V_right_eq = V[-1]
 
-        # Track convergence
-        converged = False
-        final_iteration = 0
-        final_residual = 0.0
+        # The driven contact is the right one, except for a P-left / N-right
+        # diode, where forward bias means lowering the right contact.
+        drive = -1.0 if N_net[0] < 0 < N_net[-1] else 1.0
 
-        # Gummel iteration with under-relaxation: alternate Poisson and continuity
-        for iteration in range(max_iterations):
-            V_old = self.V.copy()
+        n_steps = max(1, int(np.ceil(abs(applied_voltage) / self.BIAS_STEP - 1e-9)))
+        biases = [0.0]
+        if applied_voltage != 0.0:
+            biases += list(applied_voltage * np.arange(1, n_steps + 1) / n_steps)
 
-            # 1. Solve Poisson equation for V given n, p
-            self._solve_poisson(applied_voltage)
-
-            # 2. Apply under-relaxation (damping) for stability
-            # V_new = alpha * V + (1-alpha) * V_old
-            self.V = under_relaxation * self.V + (1 - under_relaxation) * V_old
-
-            # 3. Update n, p from V (using Boltzmann statistics)
-            self._update_carriers()
-
-            # Check convergence
-            delta_V = np.max(np.abs(self.V - V_old))
-            final_residual = delta_V
-            final_iteration = iteration + 1
-
-            if verbose and (iteration % 10 == 0 or iteration < 5):
-                V_bi = np.max(self.V) - np.min(self.V)
-                print(f"  Iteration {iteration:3d}: ΔV = {delta_V:.2e}, V_bi = {V_bi:.3f} V")
-
-            if delta_V < tolerance:
-                converged = True
-                if verbose:
-                    print(f"  ✓ Converged in {iteration + 1} iterations")
-                break
-        else:
+        converged, iterations, residual = True, 0, 0.0
+        n, p, J_n, J_p, _, _ = self._solve_continuity(V, n, p, srh, field_mobility)
+        for bias in biases:
+            target = tolerance if bias == biases[-1] else max(tolerance, 1e-2)
+            # Start from the last solution, with the change spread along its barrier
+            change = V_right_eq + drive * bias - V[-1]
+            if abs(V[-1]) > 5 * V_t:
+                V = V * (1 + change / V[-1])
+            else:
+                V = V + change * self.x / self.length
+            step_converged = False
+            for _ in range(max_iterations):
+                n, p, J_n, J_p, dn_dV, dp_dV = self._solve_continuity(V, n, p, srh, field_mobility)
+                step = self._poisson_step(V, n, p, dn_dV, dp_dV)
+                residual = float(np.max(np.abs(step)))
+                V = V + step * min(1.0, 4 * V_t / max(residual, 1e-30))
+                iterations += 1
+                if residual < target:
+                    step_converged = True
+                    break
+            n, p, J_n, J_p, _, _ = self._solve_continuity(V, n, p, srh, field_mobility)
+            converged = converged and step_converged
             if verbose:
-                print(f"  ⚠ Max iterations reached (ΔV = {delta_V:.2e})")
+                print(f"  V = {bias:+.3f} V: residual {residual:.2e} V, "
+                      f"J = {-drive * np.mean(J_n + J_p):.3e} A/cm^2")
 
-        # Apply Boltzmann correction ONLY at equilibrium
-        # Under bias, quasi-Fermi levels split and single-EF Boltzmann is incorrect
-        # Charge neutrality approximation is sufficient for bias conditions
-        if abs(applied_voltage) < 1e-6:
-            self._apply_boltzmann_correction()
-            if verbose:
-                V_range = np.max(self.V) - np.min(self.V)
-                print(f"  Final V_bi = {V_range:.3f} V (after Boltzmann correction)")
-        else:
-            if verbose:
-                V_range = np.max(self.V) - np.min(self.V)
-                print(f"  Final potential range = {V_range:.3f} V")
+        self.V, self.n, self.p = V, n, p
+
+        # Report current as positive when it leaves the driven contact, so that
+        # a forward-biased diode has positive current whichever way it faces.
+        def at_nodes(J):
+            return -drive * np.concatenate(([J[0]], 0.5 * (J[1:] + J[:-1]), [J[-1]]))
 
         return DD1DResult(
             x=self.x,
-            V=self.V,
-            n=self.n,
-            p=self.p,
+            V=V,
+            n=n,
+            p=p,
             N_d=self.N_d,
             N_a=self.N_a,
             material=self.material,
             applied_voltage=applied_voltage,
             converged=converged,
-            iterations=final_iteration,
-            residual=final_residual,
+            iterations=iterations,
+            residual=residual,
+            J_n=at_nodes(J_n),
+            J_p=at_nodes(J_p),
         )
 
-    def _initialize_equilibrium(self):
+    def _poisson_step(self, V: np.ndarray, n: np.ndarray, p: np.ndarray,
+                      dn_dV: np.ndarray, dp_dV: np.ndarray) -> np.ndarray:
         """
-        Initialize with charge neutrality and estimate of built-in potential.
+        One Newton step for eps * d2V/dx2 = -q (p - n + N_d - N_a).
 
-        Uses charge neutrality for carriers and estimates V_bi from Fermi levels.
+        dn_dV and dp_dV hold the response of the carriers to the potential.
+        Lengths are in cm, so eps_0 [F/m] is converted to F/cm.
         """
-        n_i = self.material.n_i
+        N = self.n_points
+        a = self.material.eps_r * eps_0 * 1e-2 / (q * self.dx ** 2)
+        F = np.zeros(N)
+        F[1:-1] = a * (V[2:] - 2 * V[1:-1] + V[:-2]) + (p - n + self.N_d - self.N_a)[1:-1]
+
+        jac = dp_dV - dn_dV
+        k = np.arange(1, N - 1)
+        jac[k, k] -= 2 * a
+        jac[k, k - 1] += a
+        jac[k, k + 1] += a
+        jac[[0, -1]] = 0.0                     # contact potentials are fixed
+        jac[0, 0] = jac[-1, -1] = 1.0
+        scale = np.max(np.abs(jac), axis=1)
+        return np.linalg.solve(jac / scale[:, None], -F / scale)
+
+    def _solve_continuity(self, V: np.ndarray, n_old: np.ndarray, p_old: np.ndarray,
+                          srh=None, field_mobility=None):
+        """
+        Solve dJ_n/dx = qR and dJ_p/dx = -qR with Scharfetter-Gummel fluxes.
+
+        Ohmic contacts hold both carriers at their equilibrium values.
+
+        Returns:
+            (n, p, J_n, J_p, dn_dV, dp_dV): carriers at the nodes [cm^-3],
+            current densities between the nodes along +x [A/cm^2], and the
+            carrier response to the potential at every node [cm^-3/V]
+        """
+        m, dx, n_i, V_t = self.material, self.dx, self.material.n_i, self.material.V_T
         N_net = self.N_d - self.N_a
+        u = np.diff(V) / V_t
+        B_plus, B_minus = _bernoulli(u), _bernoulli(-u)
 
-        # Initial carrier concentrations: charge neutrality everywhere
-        self.n = np.zeros(self.n_points)
-        self.p = np.zeros(self.n_points)
+        mu_n = np.full(self.n_points - 1, float(m.mu_n))
+        mu_p = np.full(self.n_points - 1, float(m.mu_p))
+        if field_mobility is not None:
+            E = np.abs(np.diff(V)) / dx
+            mu_n = field_mobility.mobility_n(E, m.mu_n)
+            mu_p = field_mobility.mobility_p(E, m.mu_p)
+        g_n, g_p = mu_n * V_t / dx, mu_p * V_t / dx      # D/dx [cm/s]
 
-        for i in range(self.n_points):
-            if abs(N_net[i]) > n_i:
-                if N_net[i] > 0:  # N-type
-                    self.n[i] = N_net[i]
-                    self.p[i] = n_i**2 / N_net[i]
-                else:  # P-type
-                    self.p[i] = -N_net[i]
-                    self.n[i] = n_i**2 / (-N_net[i])
-            else:  # Intrinsic
-                self.n[i] = n_i
-                self.p[i] = n_i
+        # SRH: R = (n p - n_i^2) / tau, linear in the carrier being solved for
+        rate = np.zeros(self.n_points)
+        if srh is not None:
+            n_1 = n_i * np.exp(srh.E_trap / V_t)
+            p_1 = n_i * np.exp(-srh.E_trap / V_t)
+            rate = dx / (srh.tau_p * (n_old + n_1) + srh.tau_n * (p_old + p_1))
 
-        # Initial potential: estimate from Fermi level difference
-        # V(x) ≈ V_T * ln(n(x)/n_i) for N-type or -V_T * ln(p(x)/n_i) for P-type
-        self.V = np.zeros(self.n_points)
-        for i in range(self.n_points):
-            if N_net[i] > n_i:  # N-type
-                self.V[i] = V_T * np.log(self.n[i] / n_i)
-            elif N_net[i] < -n_i:  # P-type
-                self.V[i] = -V_T * np.log(self.p[i] / n_i)
-            # else intrinsic, V = 0
+        n_contact = n_i * np.exp(np.arcsinh(N_net[[0, -1]] / (2 * n_i)))
+        p_contact = n_i * np.exp(-np.arcsinh(N_net[[0, -1]] / (2 * n_i)))
 
-    def _solve_poisson(self, applied_voltage: float):
-        """
-        Solve Poisson equation: d²V/dx² = -q(p - n + Nd - Na)/ε
+        dB_plus, dB_minus = _bernoulli_slope(u), _bernoulli_slope(-u)
+        nodes = np.arange(1, self.n_points - 1)
 
-        Boundary conditions based on quasi-Fermi levels at contacts:
-        - Left contact: V = 0 (reference)
-        - Right contact: V set from carrier concentration (equilibrium Fermi level)
-                        plus applied voltage
-        """
-        eps = self.material.eps_r * eps_0
-        n = self.n_points
-        n_i = self.material.n_i
+        def solve(from_right, from_left, d_right, d_left, other, contact):
+            """
+            Net flux into node i is f[i] - f[i-1] with
+            f[i] = from_right[i]*c[i+1] - from_left[i]*c[i]; d_right and d_left
+            are the slopes of those coefficients in u.
+            """
+            loss = rate * other
+            c = _solve_carrier(from_right, from_left, loss, rate * n_i ** 2, contact)
 
-        # Build sparse matrix for d²V/dx²
-        # Using finite differences: (V[i+1] - 2V[i] + V[i-1])/dx²
+            bands = np.zeros((3, self.n_points))
+            bands[1] = 1.0
+            bands[0, 2:] = from_right[1:]
+            bands[2, :-2] = from_left[:-1]
+            bands[1, 1:-1] = -(from_left[1:] + from_right[:-1]) - loss[1:-1]
 
-        diag = -2 * np.ones(n)
-        upper = np.ones(n - 1)
-        lower = np.ones(n - 1)
+            slope = (d_right * c[1:] - d_left * c[:-1]) / V_t      # df/d(V[i+1]-V[i])
+            d_rhs = np.zeros((self.n_points, self.n_points))
+            d_rhs[nodes, nodes + 1] = -slope[1:]
+            d_rhs[nodes, nodes] = slope[1:] + slope[:-1]
+            d_rhs[nodes, nodes - 1] = -slope[:-1]
+            return c, solve_banded((1, 1), bands, d_rhs)
 
-        A = sparse.diags([lower, diag, upper], [-1, 0, 1], shape=(n, n), format='lil')
-        A = A / (self.dx * self.dx)
+        n, dn_dV = solve(g_n * B_plus, g_n * B_minus, g_n * dB_plus, -g_n * dB_minus, p_old, n_contact)
+        p, dp_dV = solve(g_p * B_minus, g_p * B_plus, -g_p * dB_minus, g_p * dB_plus, n, p_contact)
 
-        # RHS: -q(p - n + Nd - Na)/ε  [convert to SI units]
-        rho = (self.p - self.n + self.N_d - self.N_a) * 1e6  # cm^-3 -> m^-3
-        b = -q * rho / eps
+        # Differencing drift against diffusion loses the tiny reverse currents to
+        # rounding. With w = n*exp(-V/V_T) each electron flux is (w[i+1] - w[i])/r[i],
+        # so summing r*f over the device gives the current from the contacts alone.
+        # Holes are the same with w = p*exp(V/V_T).
+        v = V / V_t
+        ends = np.arcsinh(N_net[[0, -1]] / (2 * n_i))
+        R = rate * (n * p - n_i ** 2)
 
-        # Boundary conditions based on doping and constant Fermi level
-        # At equilibrium with Fermi level E_F (constant):
-        #   V_left = E_F/q + V_T * ln(N_d_left/n_i)   [N-type]
-        #   V_right = E_F/q - V_T * ln(N_a_right/n_i) [P-type]
-        #
-        # Setting left as reference (V_left = 0):
-        #   0 = E_F/q + V_T * ln(N_d_left/n_i)
-        #   E_F/q = -V_T * ln(N_d_left/n_i)
-        #
-        # Then right boundary:
-        #   V_right = E_F/q - V_T * ln(N_a_right/n_i)
-        #           = -V_T * ln(N_d_left/n_i) - V_T * ln(N_a_right/n_i)
-        #           = -V_T * ln(N_d_left * N_a_right / n_i²)
-        #
-        # This gives V_bi = V_left - V_right = V_T * ln(N_d * N_a / n_i²)
-
-        # Find dominant doping type in left and right bulk regions
-        N_net_left = self.N_d[0] - self.N_a[0]
-        N_net_right = self.N_d[-1] - self.N_a[-1]
-
-        # Left contact: V = 0 (reference)
-        A[0, :] = 0
-        A[0, 0] = 1
-        b[0] = 0
-
-        # Right contact: compute potential relative to left reference
-        # For a PN junction (N-left, P-right): V_right = -V_T * ln(Nd*Na/ni²)
-        # More generally, compute from Fermi level difference
-        if abs(N_net_left) > n_i and abs(N_net_right) > n_i:
-            if N_net_left > 0 and N_net_right < 0:
-                # PN junction: N-type left, P-type right
-                Nd_left = abs(N_net_left)
-                Na_right = abs(N_net_right)
-                V_right_eq = -V_T * np.log(Nd_left * Na_right / (n_i**2))
-            elif N_net_left < 0 and N_net_right > 0:
-                # NP junction: P-type left, N-type right
-                Na_left = abs(N_net_left)
-                Nd_right = abs(N_net_right)
-                V_right_eq = V_T * np.log(Na_left * Nd_right / (n_i**2))
-            elif N_net_left > 0 and N_net_right > 0:
-                # Both N-type
-                V_right_eq = V_T * np.log(abs(N_net_right) / abs(N_net_left))
+        def current(log_r, log_w0, log_w1, source):
+            top = np.max(log_r)
+            r = np.exp(log_r - top)
+            if log_w1 >= log_w0:
+                rise = -np.exp(log_w1 - top) * np.expm1(log_w0 - log_w1)
             else:
-                # Both P-type
-                V_right_eq = -V_T * np.log(abs(N_net_right) / abs(N_net_left))
-        else:
-            # At least one side is intrinsic or lightly doped
-            V_right_eq = 0.0
+                rise = np.exp(log_w0 - top) * np.expm1(log_w1 - log_w0)
+            gained = np.concatenate(([0.0], np.cumsum(source[1:-1])))
+            return q * ((rise - np.sum(r * gained)) / np.sum(r) + gained)
 
-        # Apply voltage and set boundary
-        A[-1, :] = 0
-        A[-1, -1] = 1
-        b[-1] = V_right_eq + applied_voltage
-
-        # Solve
-        self.V = spla.spsolve(A.tocsr(), b)
-
-    def _update_carriers(self):
-        """
-        Update carrier concentrations using charge neutrality approximation.
-
-        For maximum stability during Gummel iteration:
-        - Majority carrier = doping (strict charge neutrality)
-        - Minority carrier = ni²/majority (mass action law)
-
-        This is extremely stable and works for most device physics applications.
-        """
-        n_i = self.material.n_i
-        N_net = self.N_d - self.N_a
-
-        # Use simple charge neutrality everywhere
-        for i in range(self.n_points):
-            if abs(N_net[i]) > n_i:
-                if N_net[i] > 0:  # N-type
-                    self.n[i] = abs(N_net[i])
-                    self.p[i] = n_i**2 / self.n[i]
-                else:  # P-type
-                    self.p[i] = abs(N_net[i])
-                    self.n[i] = n_i**2 / self.p[i]
-            else:
-                # Intrinsic
-                self.n[i] = n_i
-                self.p[i] = n_i
-
-    def _apply_boltzmann_correction(self):
-        """
-        Apply Boltzmann correction to final converged solution.
-
-        After Poisson equation has converged, apply Boltzmann statistics:
-        n(x) = ni * exp(q*V(x)/kT) where V is electrostatic potential
-        p(x) = ni * exp(-q*V(x)/kT)
-
-        In equilibrium with constant Fermi level, this automatically gives
-        depletion in the junction region.
-
-        This is done POST-convergence for numerical stability.
-        """
-        n_i = self.material.n_i
-
-        # Apply Boltzmann statistics using the converged potential
-        # Need to find reference point for Fermi level
-        # Use average of bulk potentials
-        idx_left = int(0.1 * self.n_points)
-        idx_right = int(0.9 * self.n_points)
-
-        # In equilibrium, Fermi level is constant
-        # At left (N-side): EF/q = V_left - VT*ln(Nd/ni)
-        # At right (P-side): EF/q = V_right + VT*ln(Na/ni)
-        # Average these to get EF/q
-        N_net_left = self.N_d[idx_left] - self.N_a[idx_left]
-        N_net_right = self.N_d[idx_right] - self.N_a[idx_right]
-
-        if abs(N_net_left) > n_i:
-            EF_left = self.V[idx_left] - V_T * np.log(abs(N_net_left) / n_i)
-        else:
-            EF_left = self.V[idx_left]
-
-        if abs(N_net_right) > n_i:
-            EF_right = self.V[idx_right] + V_T * np.log(abs(N_net_right) / n_i)
-        else:
-            EF_right = self.V[idx_right]
-
-        EF = (EF_left + EF_right) / 2  # Average Fermi level
-
-        # Now apply Boltzmann with this Fermi level
-        for i in range(self.n_points):
-            # Boltzmann relations:
-            # n = ni * exp((V - EF)/VT)
-            # p = ni * exp((EF - V)/VT)
-            psi = np.clip((self.V[i] - EF) / V_T, -20, 20)
-
-            self.n[i] = n_i * np.exp(psi)
-            self.p[i] = n_i * np.exp(-psi)
-
-            # These automatically satisfy n*p = ni² (Boltzmann property)
-
-        # Apply minimum carrier concentration
-        min_carrier = 1e4  # cm^-3
-        for i in range(self.n_points):
-            self.n[i] = max(self.n[i], min_carrier)
-            self.p[i] = max(self.p[i], min_carrier)
-
-            # Re-enforce mass action after applying minimum
-            np_product = self.n[i] * self.p[i]
-            if np_product < n_i**2:
-                scale = np.sqrt(n_i**2 / np_product)
-                self.n[i] *= scale
-                self.p[i] *= scale
+        log_ni = np.log(n_i)
+        J_n = current(-np.log(g_n * B_plus) - v[1:],
+                      log_ni + ends[0] - v[0], log_ni + ends[1] - v[-1], R)
+        J_p = -current(-np.log(g_p * B_plus) + v[:-1],
+                       log_ni - ends[0] + v[0], log_ni - ends[1] + v[-1], R)
+        return n, p, J_n, J_p, dn_dV, dp_dV
 
 
 @dataclass
@@ -524,6 +485,8 @@ class DD1DResult:
     converged: bool = True     # Whether solver converged
     iterations: int = 0        # Number of iterations taken
     residual: float = 0.0      # Final residual
+    J_n: Optional[np.ndarray] = None  # Electron current density [A/cm^2], positive in forward bias
+    J_p: Optional[np.ndarray] = None  # Hole current density [A/cm^2], positive in forward bias
 
     def built_in_potential(self) -> float:
         """Calculate built-in potential from doping levels [V].
@@ -531,36 +494,38 @@ class DD1DResult:
         Uses Vbi = V_T * ln(N_d * N_a / n_i^2), which is a material/doping
         property independent of applied bias.
         """
-        V_T = k_B * 300.0 / q  # thermal voltage at nominal T
         # Use peak donor and acceptor concentrations
         N_d_max = np.max(self.N_d)
         N_a_max = np.max(self.N_a)
         n_i = self.material.n_i
         if N_d_max > 0 and N_a_max > 0 and n_i > 0:
-            return V_T * np.log(N_d_max * N_a_max / n_i ** 2)
+            return self.material.V_T * np.log(N_d_max * N_a_max / n_i ** 2)
         return np.max(self.V) - np.min(self.V)  # fallback
 
-    def depletion_width(self, threshold: float = 1e13) -> float:
+    def depletion_width(self, threshold: Optional[float] = None) -> float:
         """
         Estimate depletion region width [cm].
 
         Args:
-            threshold: Carrier concentration threshold [cm^-3]
+            threshold: If given, measure the span where both carriers are
+                below this concentration [cm^-3]. By default the uncovered
+                doping charge is integrated, which matches the width used in
+                the depletion approximation.
 
         Returns:
             Depletion width [cm]
         """
-        # Find region where both n and p are below threshold
-        depleted = (self.n < threshold) & (self.p < threshold)
+        dx = self.x[1] - self.x[0]
+        if threshold is None:
+            doping = np.maximum(np.abs(self.N_d - self.N_a), self.material.n_i)
+            uncovered = np.clip(1.0 - (self.n + self.p) / doping, 0.0, 1.0)
+            return float(np.sum(uncovered) * dx)
 
+        depleted = (self.n < threshold) & (self.p < threshold)
         if not np.any(depleted):
             return 0.0
-
-        # Find start and end of depletion region
         indices = np.where(depleted)[0]
-        width = (indices[-1] - indices[0]) * (self.x[1] - self.x[0])
-
-        return width
+        return (indices[-1] - indices[0]) * dx
 
     def electric_field(self) -> np.ndarray:
         """Calculate electric field E = -dV/dx [V/cm]"""
@@ -591,25 +556,18 @@ class DD1DResult:
         """
         Calculate total current density [A/cm²]
 
-        Returns average current density through the device.
-        For diodes, this represents the forward/reverse current.
+        Positive for a forward-biased diode. In steady state the total current
+        is the same everywhere, so the mean only removes rounding noise.
         """
+        if self.J_n is not None and self.J_p is not None:
+            return float(np.mean(self.J_n + self.J_p))
+
+        # Results built by other solvers may not carry currents
         dx = self.x[1] - self.x[0]
         E = self.electric_field()
-
-        # Calculate electron current density: J_n = q*mu_n*n*E + q*D_n*dn/dx
-        dn_dx = np.gradient(self.n, dx)
-        J_n = q * self.material.mu_n * self.n * E + q * self.material.D_n * dn_dx
-
-        # Calculate hole current density: J_p = q*mu_p*p*E - q*D_p*dp/dx
-        dp_dx = np.gradient(self.p, dx)
-        J_p = q * self.material.mu_p * self.p * E - q * self.material.D_p * dp_dx
-
-        # Total current density (should be constant in steady state)
-        J_total = J_n + J_p
-
-        # Return average current density
-        return np.mean(J_total)
+        J_n = q * self.material.mu_n * self.n * E + q * self.material.D_n * np.gradient(self.n, dx)
+        J_p = q * self.material.mu_p * self.p * E - q * self.material.D_p * np.gradient(self.p, dx)
+        return float(np.mean(J_n + J_p))
 
 
 class PNJunctionAnalyzer:
@@ -641,18 +599,7 @@ class PNJunctionAnalyzer:
 
             result = solver.solve(applied_voltage=V_app, verbose=False)
 
-            # Estimate current density from gradient near junction
-            # J_total ≈ J_n + J_p
-            # Simplified: use drift current J ≈ σ·E where σ ≈ q(μn·n + μp·p)
-
-            E = result.electric_field()
-            sigma = q * (solver.material.mu_n * result.n + solver.material.mu_p * result.p)
-
-            # Current density at junction (approximate)
-            junction_idx = len(result.x) // 2
-            J = sigma[junction_idx] * E[junction_idx]  # [A/cm^2]
-
-            currents[i] = J  # Store as current density
+            currents[i] = result.current_density()
 
         return voltages, currents
 

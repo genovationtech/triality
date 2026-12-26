@@ -96,7 +96,7 @@ def solve(equation, domain, bc=None, resolution=50, verbose=True, forcing=None):
     Solve a PDE automatically.
 
     Args:
-        equation: PDE equation (e.g., laplacian(u) == 1)
+        equation: PDE equation (e.g., Eq(laplacian(u), 1))
         domain: Geometric domain (e.g., Interval(0, 1))
         bc: Boundary conditions (e.g., {'left': 0, 'right': 0})
         resolution: Grid resolution
@@ -109,7 +109,7 @@ def solve(equation, domain, bc=None, resolution=50, verbose=True, forcing=None):
     Example:
         >>> from triality import *
         >>> u = Field("u")
-        >>> sol = solve(laplacian(u) == 1, Interval(0, 1), bc={'left': 0, 'right': 0})
+        >>> sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={'left': 0, 'right': 0})
         >>> sol.plot()
     """
 

@@ -825,20 +825,20 @@ tau_chem = ChemicalTimeScale.estimate_chemical_time(
 
 **API Example:**
 ```python
-from triality import Field, laplacian, solve, Interval, Rectangle
+from triality import Field, Eq, laplacian, solve, Interval, Rectangle
 
 u = Field("u")
 
 # 1D Poisson
 sol = solve(
-    laplacian(u) == -1,
+    Eq(laplacian(u), -1),
     domain=Interval(0, 1),
     bc={'left': 0, 'right': 0}
 )
 
 # 2D Poisson
 sol = solve(
-    laplacian(u) == -2,
+    Eq(laplacian(u), -2),
     domain=Rectangle((0, 1), (0, 1)),
     bc={'left': 0, 'right': 0, 'top': 0, 'bottom': 0}
 )
@@ -1019,7 +1019,7 @@ triality/
 
 ```python
 # Automatic PDE solving
-from triality import Field, Constant, solve
+from triality import Field, Constant, Eq, solve
 from triality import laplacian, grad, div, dx, dy
 from triality import Interval, Rectangle, Square, Circle
 
@@ -1060,7 +1060,7 @@ route = router.route(start, end, objective)
 **Pattern 3: PDE Solving**
 ```python
 u = Field("u")
-equation = laplacian(u) == source
+equation = Eq(laplacian(u), source)
 solution = solve(equation, domain, bc={...})
 ```
 

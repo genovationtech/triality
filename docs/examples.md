@@ -9,13 +9,13 @@ All examples are in `triality/examples/`. Run them with `python triality/example
 Solve a 1D Poisson equation analytically and compare with Triality.
 
 ```python
-from triality import Field, solve, laplacian, Interval
+from triality import Field, Eq, solve, laplacian, Interval
 
 u = Field("u")
 
 # Solve ∇²u = 1 on [0,1] with u(0)=u(1)=0
 # Analytical solution: u(x) = x(x-1)/2
-sol = solve(laplacian(u) == 1, Interval(0, 1), bc={'left': 0, 'right': 0})
+sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={'left': 0, 'right': 0})
 
 import numpy as np
 x = np.linspace(0, 1, 100)
@@ -32,15 +32,15 @@ print(f"Max error: {error:.2e}")   # < 1e-10
 Solve the 2D Laplace equation on a unit square.
 
 ```python
-from triality import Field, solve, laplacian, Rectangle
+from triality import Field, Eq, solve, laplacian, Rectangle
 
 u = Field("u")
 bc = {
     'left': 0, 'right': 1,
-    'top': ('neumann', 0), 'bottom': ('neumann', 0)
+    'top': 0, 'bottom': 0
 }
-sol = solve(laplacian(u) == 0, Rectangle(0,1,0,1), bc=bc, params={'resolution': 50})
-sol.plot(title="2D Laplace — Voltage")
+sol = solve(Eq(laplacian(u), 0), Rectangle(0,1,0,1), bc=bc, resolution=50)
+sol.plot()
 ```
 
 ---
@@ -203,28 +203,22 @@ best_path.plot(overlay=plan.image)
 Simulate a p-n junction diode.
 
 ```python
-from triality.drift_diffusion import DriftDiffusionSolver
+import numpy as np
+from triality.drift_diffusion import DriftDiffusionSolverV2
 
-solver = DriftDiffusionSolver(
-    length=1e-4,        # 100 µm device
+solver = DriftDiffusionSolverV2(
+    length=1e-4,        # cm, a 1 µm device
     n_points=200,
-    material='silicon',
+    material='Silicon',
     temperature=300     # K
 )
 
-# Doping profile: p-n junction at midpoint
-solver.set_doping_profile(
-    n_donor=lambda x: 1e16 if x > 5e-5 else 0,    # n-side: 10^16 cm^-3
-    p_acceptor=lambda x: 1e16 if x < 5e-5 else 0   # p-side: 10^16 cm^-3
-)
+# Step junction at the midpoint: n-side left, p-side right
+solver.set_pn_junction(N_d_level=1e17, N_a_level=5e16)   # cm^-3
 
-# Forward bias I-V curve
-import numpy as np
-voltages = np.linspace(-0.5, 0.7, 50)
-currents = []
-for V in voltages:
-    result = solver.solve(applied_voltage=V)
-    currents.append(result.terminal_current())
+# I-V curve. Positive voltage is forward bias and gives positive current.
+iv = solver.compute_iv(voltage_range=(-0.5, 0.7), n_points=25)
+voltages, currents = iv.iv_voltages, iv.iv_currents
 
 import matplotlib.pyplot as plt
 plt.semilogy(voltages, np.abs(currents))

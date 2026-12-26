@@ -95,7 +95,8 @@ class TestDriftDiffusion1D:
 
         # Check boundary conditions
         assert abs(result.V[0]) < 1e-6, "Left boundary should be at reference (0V)"
-        assert abs(result.V[-1]) < 1e-6, "Right boundary should be at 0V (equilibrium)"
+        # With no bias the P contact sits below the N contact by the built-in potential
+        assert abs(result.V[0] - result.V[-1] - result.built_in_potential()) < 1e-3
 
         # Check physics: built-in potential should be positive
         V_bi = result.built_in_potential()
@@ -267,6 +268,74 @@ class TestIVCharacteristics:
                 assert ratio > 2, "Should show some rectification behavior"
 
 
+class TestDiodeEquation:
+    """Check the diode against the Shockley equation"""
+
+    N_D, N_A, HALF = 1e17, 5e16, 2e-4
+
+    def _diode(self, temperature=300.0):
+        solver = DriftDiffusion1D(length=2 * self.HALF, n_points=200)
+        solver.set_material(SemiconductorMaterial.Silicon(temperature))
+        solver.set_doping(
+            N_d=lambda x: self.N_D if x < self.HALF else 0,
+            N_a=lambda x: 0 if x < self.HALF else self.N_A,
+        )
+        return solver
+
+    def _shockley(self, solver, voltage):
+        """Ideal current of a diode with contacts close to the junction [A/cm^2]"""
+        m = solver.material
+        charge, eps = 1.602e-19, m.eps_r * 8.854e-14
+        V_bi = m.V_T * np.log(self.N_D * self.N_A / m.n_i ** 2)
+        W = np.sqrt(2 * eps * (V_bi - voltage) / charge * (1 / self.N_A + 1 / self.N_D))
+        w_n = self.HALF - W * self.N_A / (self.N_A + self.N_D)
+        w_p = self.HALF - W * self.N_D / (self.N_A + self.N_D)
+        J_0 = charge * m.n_i ** 2 * (m.D_n / (self.N_A * w_p) + m.D_p / (self.N_D * w_n))
+        return J_0 * np.expm1(voltage / m.V_T)
+
+    def test_no_current_at_zero_bias(self):
+        assert abs(self._diode().solve(0.0).current_density()) < 1e-18
+
+    def test_matches_shockley(self):
+        solver = self._diode()
+        for voltage in (-1.0, -0.3, 0.1, 0.3, 0.5):
+            result = solver.solve(voltage)
+            assert result.converged
+            expected = self._shockley(solver, voltage)
+            assert abs(result.current_density() / expected - 1) < 0.03, voltage
+
+    def test_current_rises_with_forward_bias(self):
+        solver = self._diode()
+        J = [solver.solve(v).current_density() for v in (0.0, 0.175, 0.35, 0.525, 0.7, 0.8)]
+        assert all(b > a for a, b in zip(J, J[1:]))
+
+    def test_current_rises_with_temperature(self):
+        J = [self._diode(T).solve(0.5).current_density() for T in (250, 300, 350, 400)]
+        assert all(b > 5 * a for a, b in zip(J, J[1:]))
+
+    def test_direction_does_not_matter(self):
+        flipped = DriftDiffusion1D(length=2 * self.HALF, n_points=200)
+        flipped.set_doping(
+            N_d=lambda x: 0 if x < self.HALF else self.N_D,
+            N_a=lambda x: self.N_A if x < self.HALF else 0,
+        )
+        J = self._diode().solve(0.5).current_density()
+        assert abs(flipped.solve(0.5).current_density() / J - 1) < 0.02
+
+    def test_uniform_bar_obeys_ohms_law(self):
+        bar = DriftDiffusion1D(length=4e-4, n_points=100)
+        bar.set_doping(N_d=lambda x: 1e17, N_a=lambda x: 0)
+        expected = 1.602e-19 * bar.material.mu_n * 1e17 * 0.1 / 4e-4
+        assert abs(bar.solve(0.1).current_density() / expected - 1) < 1e-3
+
+    def test_recombination_adds_low_bias_current(self):
+        from triality.drift_diffusion import ShockleyReadHall
+        solver = self._diode()
+        srh = ShockleyReadHall(tau_n=1e-8, tau_p=1e-8)
+        assert solver.solve(0.3, srh=srh).current_density() > 2 * solver.solve(0.3).current_density()
+        assert abs(solver.solve(0.0, srh=srh).current_density()) < 1e-9
+
+
 class TestPhysicsConsistency:
     """Test physics consistency and sanity checks"""
 
@@ -332,6 +401,7 @@ def run_all_tests():
         TestPNJunction,
         TestBiasEffects,
         TestIVCharacteristics,
+        TestDiodeEquation,
         TestPhysicsConsistency,
     ]
 

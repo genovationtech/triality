@@ -162,7 +162,7 @@ Write the equation. Triality classifies it (elliptic, parabolic, hyperbolic — 
 from triality import *
 
 u = Field("u")
-sol = solve(laplacian(u) == 1, Interval(0, 1), bc={"left": 0, "right": 0})
+sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={"left": 0, "right": 0})
 # Solved. ~1ms. 2nd-order convergence. Assumptions tracked.
 ```
 
@@ -231,7 +231,7 @@ laplacian(u)          # nabla^2 u
 grad(u)               # nabla u
 div(u)                # nabla . u
 d_dt(u)               # du/dt
-laplacian(u) == f     # PDE construction
+Eq(laplacian(u), f)   # PDE construction
 ```
 
 Fields carry units, metadata, fidelity tiers, and canonical vocabulary. Domains support intervals, rectangles, circles, cubes, and meshes. The unit system enforces dimensional analysis across all module boundaries.
@@ -390,7 +390,7 @@ Dependencies: `pyo3 0.22`, `ndarray 0.16` with `rayon` parallelization.
 ### Quick Setup
 
 ```bash
-git clone https://github.com/genovation-tech/triality.git && cd triality
+git clone https://github.com/genovationtech/triality.git && cd triality
 ./setup.sh
 ```
 
@@ -430,22 +430,24 @@ make run
 from triality import *
 
 u = Field("u")
-sol = solve(laplacian(u) == 1, Interval(0, 1), bc={"left": 0, "right": 0})
-print(f"Max value: {sol.values.max():.4f}")
+sol = solve(Eq(laplacian(u), 1), Interval(0, 1), bc={"left": 0, "right": 0})
+print(f"Value at the middle: {sol(0.5):.4f}")   # -0.1250
 ```
 
 ### Electrostatic Field Analysis
 
 ```python
-from triality.electrostatics import ElectrostaticSolver
+from triality.electrostatics import ElectrostaticSolver, BoundaryCondition, BoundaryType
 
-solver = ElectrostaticSolver(nx=100, ny=100, Lx=0.1, Ly=0.1)
-solver.add_conductor(0.04, 0.04, 0.06, 0.06, voltage=100.0)
-solver.add_conductor(0.02, 0.08, 0.08, 0.09, voltage=0.0)
+solver = ElectrostaticSolver()
+solver.set_domain((0, 0.1), (0, 0.1))   # metres
+solver.set_resolution(60)
+solver.add_boundary(BoundaryCondition(BoundaryType.DIRICHLET, 100.0,
+    region=lambda x, y: 0.04 <= x <= 0.06 and 0.04 <= y <= 0.06))   # 100 V conductor
+solver.add_boundary(BoundaryCondition(BoundaryType.GROUNDED,
+    region=lambda x, y: 0.02 <= x <= 0.08 and 0.08 <= y <= 0.09))   # grounded strip
 result = solver.solve()
-
-print(f"Max E-field: {result.max_field:.1f} V/m")
-print(f"Capacitance: {result.capacitance:.2e} F/m")
+print(result.electric_field(0.05, 0.07))   # (Ex, Ey) in V/m, between the two
 ```
 
 ### Run Any Module via Runtime SDK
